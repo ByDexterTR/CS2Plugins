@@ -115,6 +115,8 @@ public partial class Ads
   }
 
   private int _tickCounter;
+  private bool _textLive;
+  private bool _hudLive;
 
   private void OnTick()
   {
@@ -128,7 +130,11 @@ public partial class Ads
     if (_tickCounter >= every)
       _tickCounter = 0;
 
-    RenderPlayers(now, _tickCounter == 0);
+    bool text = _activeScreenText != null || _screenTextCount > 0 || _textLive;
+    bool hud = _tickCounter == 0 && (_activeHudAd != null || _hudLive);
+
+    if (text || hud)
+      RenderPlayers(now, text, hud);
   }
 
   private void TickQueue(AdQueue queue, float now)
@@ -195,8 +201,11 @@ public partial class Ads
     }
   }
 
-  private void RenderPlayers(float now, bool renderHud)
+  private void RenderPlayers(float now, bool renderText, bool renderHud)
   {
+    bool textLive = false;
+    bool hudLive = false;
+
     for (int slot = 0; slot < MaxSlots; slot++)
     {
       var player = Utilities.GetPlayerFromSlot(slot);
@@ -215,11 +224,21 @@ public partial class Ads
       if (_overrideHud[slot] != null && now >= _overrideHudUntil[slot])
         _overrideHud[slot] = null;
 
-      RenderScreenText(slot, player);
+      if (renderText)
+        RenderScreenText(slot, player);
 
       if (renderHud)
         RenderHud(slot, player);
+
+      if (_overrideText[slot] != null)
+        textLive = true;
+
+      if (_overrideHud[slot] != null || _hudShown[slot])
+        hudLive = true;
     }
+
+    _textLive = textLive;
+    _hudLive = hudLive;
   }
 
   private void RenderScreenText(int slot, CCSPlayerController player)
@@ -257,23 +276,26 @@ public partial class Ads
 
   private void RenderHud(int slot, CCSPlayerController player)
   {
-    if (_menus.IsOpen(player) || HudGuard.Blocked(slot))
-      return;
-
     string? html = _overrideHud[slot];
     if (html == null && _activeHudAd != null && CanSeeCached(ref _hudVis[slot], _activeHudAd, player, _activeHudAd.Flag, _activeHudAd.IgnoreFlag))
       html = _activeHudAd.Text;
 
+    if (html == null && !_hudShown[slot])
+      return;
+
+    if (_menus.IsOpen(player) || HudGuard.Blocked(slot))
+      return;
+
     if (html != null)
     {
-      HudGuard.Send(player, Fill(html, player));
+      player.PrintToCenterHtml(Fill(html, player));
       _hudShown[slot] = true;
       return;
     }
 
     if (_hudShown[slot])
     {
-      HudGuard.Send(player, " ");
+      player.PrintToCenterHtml(" ");
       _hudShown[slot] = false;
     }
   }

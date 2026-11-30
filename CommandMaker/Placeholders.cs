@@ -60,7 +60,6 @@ public partial class CommandMaker
   private List<CCSPlayerController> _tickPlayers = new();
   private int _tickPlayersAt = -1;
 
-  private CCSGameRules? _gameRules;
   private CTeam? _teamT;
   private CTeam? _teamCT;
 
@@ -79,14 +78,7 @@ public partial class CommandMaker
     }
   }
 
-  private CCSGameRules? GameRules
-  {
-    get
-    {
-      _gameRules ??= Utilities.FindAllEntitiesByDesignerName<CCSGameRulesProxy>("cs_gamerules").FirstOrDefault()?.GameRules;
-      return _gameRules;
-    }
-  }
+  private static CCSGameRules? GameRules => Utilities.GetGameRules();
 
   private void RefreshTeamEntities()
   {
@@ -107,7 +99,6 @@ public partial class CommandMaker
 
   private void ClearEntityCache()
   {
-    _gameRules = null;
     _teamT = null;
     _teamCT = null;
   }

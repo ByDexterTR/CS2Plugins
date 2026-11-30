@@ -29,7 +29,15 @@ public class Speedometer : BasePlugin
         (3000f, 255, 0, 0)
     };
 
+    private const int ColorBucket = 8;
+    private const int ResendTicks = 32;
+    private const string Icon = "<img src='https://raw.githubusercontent.com/ByDexterTR/CS2Plugins/refs/heads/main/img/speedometer.png'> ";
+
     private readonly bool[] _enabled = new bool[MaxSlots];
+    private readonly int[] _lastSpeed = new int[MaxSlots];
+    private readonly int[] _lastTick = new int[MaxSlots];
+    private readonly string?[] _prefixCache = new string?[3000 / ColorBucket + 2];
+    private readonly string?[] _numberCache = new string?[4096];
     private int _enabledCount;
 
     private readonly HashSet<ulong> _savedDisabled = new();
@@ -42,7 +50,6 @@ public class Speedometer : BasePlugin
     {
         LoadSaved();
 
-        HudGuard.Install(this);
         RegisterListener<OnTick>(OnTick);
         RegisterEventHandler<EventPlayerConnectFull>(OnPlayerConnectFull);
         RegisterListener<OnClientAuthorized>(OnClientAuthorized);
@@ -120,6 +127,7 @@ public class Speedometer : BasePlugin
         int slot = player.Slot;
         if (slot >= 0 && slot < MaxSlots && IsHudEnabledFor(Util.SteamId(player)) && !_enabled[slot])
         {
+            _lastSpeed[slot] = -1;
             _enabled[slot] = true;
             _enabledCount++;
         }
@@ -158,6 +166,8 @@ public class Speedometer : BasePlugin
         if (slot < 0 || slot >= MaxSlots)
             return;
 
+        _lastTick[slot] = 0;
+        _lastSpeed[slot] = -1;
         _enabled[slot] = !_enabled[slot];
         _enabledCount += _enabled[slot] ? 1 : -1;
 
@@ -190,7 +200,8 @@ public class Speedometer : BasePlugin
         if (_enabledCount == 0)
             return;
 
-        if (Server.TickCount % HudTickRate != 0)
+        int tick = Server.TickCount;
+        if (tick % HudTickRate != 0)
             return;
 
         for (int slot = 0; slot < MaxSlots; slot++)
@@ -210,9 +221,19 @@ public class Speedometer : BasePlugin
                 continue;
 
             var vel = targetPawn.AbsVelocity;
-            float speed = MathF.Sqrt(vel.X * vel.X + vel.Y * vel.Y);
+            int speed = (int)MathF.Sqrt(vel.X * vel.X + vel.Y * vel.Y);
 
-            HudGuard.Send(player, $"<font color='{SpeedColor(speed)}' class='fontSize-l'><img src='https://raw.githubusercontent.com/ByDexterTR/CS2Plugins/refs/heads/main/img/speedometer.png'> {(int)speed} u/s</font>");
+            if (speed == _lastSpeed[slot] && tick - _lastTick[slot] < ResendTicks)
+                continue;
+
+            _lastSpeed[slot] = speed;
+            _lastTick[slot] = tick;
+
+            int bucket = Math.Min(speed / ColorBucket, _prefixCache.Length - 1);
+            var prefix = _prefixCache[bucket] ??= $"<font color='{SpeedColor(bucket * ColorBucket)}' class='fontSize-l'>{Icon}";
+            var number = (uint)speed < (uint)_numberCache.Length ? (_numberCache[speed] ??= speed.ToString()) : speed.ToString();
+
+            player.PrintToCenterHtml(string.Concat(prefix, number, " u/s</font>"));
         }
     }
 

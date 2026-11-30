@@ -1,8 +1,6 @@
 using System.Text;
-using System.Text.RegularExpressions;
 using CounterStrikeSharp.API;
 using CounterStrikeSharp.API.Core;
-using CounterStrikeSharp.API.Modules.UserMessages;
 using static CounterStrikeSharp.API.Core.Listeners;
 
 namespace ByDexter.Shared;
@@ -28,12 +26,24 @@ public class WasdMenuManager
 {
   private const int PerPage = 5;
   private const int HudTickRate = 4;
-  private const int LegacyEventMessageId = 207;
-  private const int ShowCenterHtmlEventId = 226;
+  private const int BlockTicks = 16;
+  private const int MaxSlots = 64;
+  private const int BoardLength = MaxSlots * 2 + 1;
+  private const string BoardKey = "ByDexter.HudBoard";
 
-  private static readonly Regex HtmlValue = new(@"val_string:\s*""(.*?)""", RegexOptions.Compiled);
-  private static readonly Regex MenuTag = new(@"^<[A-Za-z0-9]+/>", RegexOptions.Compiled);
+  private static readonly int[] Board = Obtain();
 
+  private static int[] Obtain()
+  {
+    if (AppDomain.CurrentDomain.GetData(BoardKey) is int[] board)
+      return board;
+
+    board = new int[BoardLength];
+    AppDomain.CurrentDomain.SetData(BoardKey, board);
+    return board;
+  }
+
+  private readonly int _id = Interlocked.Increment(ref Board[BoardLength - 1]);
   private readonly BasePlugin _plugin;
   private readonly Func<string> _scrollLabel;
   private readonly Func<string> _selectLabel;
@@ -45,8 +55,6 @@ public class WasdMenuManager
   private readonly List<Session> _tickBuffer = new(64);
   private readonly Dictionary<int, Dictionary<string, int>> _memory = new();
   private bool _tickHooked;
-  private bool _messageHooked;
-  private readonly UserMessage.UserMessageHandler _onCenterHtml;
 
   private class Session
   {
@@ -68,42 +76,27 @@ public class WasdMenuManager
     _pageLabel = pageLabel;
     _tag = $"<{new string(plugin.ModuleName.Where(char.IsLetterOrDigit).ToArray())}/>";
 
-    _onCenterHtml = OnCenterHtml;
     plugin.RegisterListener<OnClientDisconnect>(OnClientDisconnect);
   }
+
+  private void Claim(int slot)
+  {
+    if ((uint)slot >= MaxSlots)
+      return;
+
+    Board[slot] = Server.TickCount + BlockTicks;
+    Board[MaxSlots + slot] = _id;
+  }
+
+  private bool Superseded(int slot) =>
+    (uint)slot < MaxSlots
+    && Board[MaxSlots + slot] != _id
+    && Board[slot] > Server.TickCount;
 
   private void OnClientDisconnect(int slot)
   {
     _sessions.Remove(slot);
     _memory.Remove(slot);
-  }
-
-  private HookResult OnCenterHtml(UserMessage message)
-  {
-    if (_sessions.Count == 0)
-      return HookResult.Continue;
-
-    if (message.ReadUInt("eventid") != ShowCenterHtmlEventId)
-      return HookResult.Continue;
-
-    var value = HtmlValue.Match(message.DebugString);
-    if (!value.Success)
-      return HookResult.Continue;
-
-    var tag = MenuTag.Match(value.Groups[1].Value);
-    if (!tag.Success || tag.Value == _tag)
-      return HookResult.Continue;
-
-    foreach (var recipient in message.Recipients)
-    {
-      if (recipient == null || !recipient.IsValid)
-        continue;
-
-      if (_sessions.TryGetValue(recipient.Slot, out var session))
-        CloseSession(session, false);
-    }
-
-    return HookResult.Continue;
   }
 
   public void Open(CCSPlayerController player, string title, List<WasdItem> items)
@@ -136,17 +129,12 @@ public class WasdMenuManager
     };
     session.Html = BuildHtml(session);
     _sessions[slot] = session;
+    Claim(slot);
 
     if (!_tickHooked)
     {
       _plugin.RegisterListener<OnTick>(OnTick);
       _tickHooked = true;
-    }
-
-    if (!_messageHooked)
-    {
-      _plugin.HookUserMessage(LegacyEventMessageId, _onCenterHtml);
-      _messageHooked = true;
     }
   }
 
@@ -172,14 +160,7 @@ public class WasdMenuManager
   private void OnTick()
   {
     if (_sessions.Count == 0)
-    {
-      if (_messageHooked)
-      {
-        _plugin.UnhookUserMessage(LegacyEventMessageId, _onCenterHtml);
-        _messageHooked = false;
-      }
       return;
-    }
 
     _tickBuffer.Clear();
     _tickBuffer.AddRange(_sessions.Values);
@@ -188,7 +169,7 @@ public class WasdMenuManager
     {
       var player = session.Player;
 
-      if (player == null || !player.IsValid)
+      if (player == null || !player.IsValid || Superseded(player.Slot))
       {
         CloseSession(session, false);
         continue;
@@ -224,12 +205,13 @@ public class WasdMenuManager
     }
   }
 
-  private static void Draw(Session session, CCSPlayerController player)
+  private void Draw(Session session, CCSPlayerController player)
   {
     if (!session.Dirty && Server.TickCount % HudTickRate != 0)
       return;
 
     session.Dirty = false;
+    Claim(player.Slot);
     player.PrintToCenterHtml(session.Html);
   }
 

@@ -103,7 +103,6 @@ public partial class TeamShuffle : BasePlugin, IPluginConfig<TeamShuffleConfig>
   private bool wasWarmup = true;
   private bool pistolRound;
   private bool roundLive;
-  private CCSGameRulesProxy? gameRulesProxy;
   private ConVar? cvHalftime;
   private ConVar? cvMaxRounds;
 
@@ -188,13 +187,7 @@ public partial class TeamShuffle : BasePlugin, IPluginConfig<TeamShuffleConfig>
     }
   }
 
-  private CCSGameRules? GameRules()
-  {
-    if (gameRulesProxy == null || !gameRulesProxy.IsValid)
-      gameRulesProxy = Utilities.FindAllEntitiesByDesignerName<CCSGameRulesProxy>("cs_gamerules").FirstOrDefault();
-
-    return gameRulesProxy?.GameRules;
-  }
+  private static CCSGameRules? GameRules() => Utilities.GetGameRules();
 
   private bool IsWarmup()
   {

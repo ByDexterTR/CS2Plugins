@@ -237,6 +237,7 @@ public partial class Ads
     {
       case "hudsay":
         _overrideHud[slot] = text;
+        _hudLive = true;
         _overrideHudUntil[slot] = now + MathF.Max(0.1f, ad.Life);
         _hudEventAd[slot] = index;
         break;
@@ -256,6 +257,7 @@ public partial class Ads
             Justify = template.Justify,
             Background = template.Background
           };
+        _textLive = true;
         _overrideTextUntil[slot] = now + MathF.Max(0.1f, ad.Life);
         _textEventAd[slot] = index;
         break;

@@ -220,6 +220,7 @@ public partial class WardenMarker : BasePlugin, IPluginConfig<WardenMarkerConfig
 
   private void OnClientPutInServer(int slot)
   {
+    _eligibleDirty = true;
     if (slot < 0 || slot >= MaxSlots)
       return;
 
@@ -230,6 +231,7 @@ public partial class WardenMarker : BasePlugin, IPluginConfig<WardenMarkerConfig
 
   private void OnClientAuthorized(int slot, SteamID steamId)
   {
+    _eligibleDirty = true;
     if (slot < 0 || slot >= MaxSlots)
       return;
 
@@ -240,6 +242,7 @@ public partial class WardenMarker : BasePlugin, IPluginConfig<WardenMarkerConfig
 
   private void OnClientDisconnectPost(int slot)
   {
+    _eligibleDirty = true;
     if (slot < 0 || slot >= MaxSlots)
       return;
 
@@ -258,6 +261,7 @@ public partial class WardenMarker : BasePlugin, IPluginConfig<WardenMarkerConfig
 
   private HookResult OnPlayerTeam(EventPlayerTeam ev, GameEventInfo info)
   {
+    _eligibleDirty = true;
     if (ev.Userid != null && ev.Userid.IsValid && ev.Team != (int)CsTeam.CounterTerrorist)
       Clear(ev.Userid.Slot);
 
@@ -307,8 +311,18 @@ public partial class WardenMarker : BasePlugin, IPluginConfig<WardenMarkerConfig
     return HookResult.Handled;
   }
 
-  private void OnTick()
+  private const int EligibleTicks = 32;
+
+  private readonly List<CCSPlayerController> _eligible = new(16);
+  private int _eligibleAt;
+  private bool _eligibleDirty = true;
+
+  private void RebuildEligible(int tick)
   {
+    _eligible.Clear();
+    _eligibleDirty = false;
+    _eligibleAt = tick;
+
     foreach (var player in Util.Players())
     {
       if (!player.IsValid)
@@ -324,14 +338,36 @@ public partial class WardenMarker : BasePlugin, IPluginConfig<WardenMarkerConfig
         continue;
       }
 
-      var wanted = Get(player).Key switch
+      var key = Get(player).Key;
+      if ((key != "use" && key != "inspect") || !HasAccess(player))
       {
-        "use" => PlayerButtons.Use,
-        "inspect" => PlayerButtons.Inspect,
-        _ => (PlayerButtons)0
-      };
+        _oldButtons[slot] = 0;
+        continue;
+      }
 
-      if (wanted == 0 || !Util.TryGetButtons(player, out var buttons))
+      _eligible.Add(player);
+    }
+  }
+
+  private void OnTick()
+  {
+    int tick = Server.TickCount;
+    if (_eligibleDirty || (uint)(tick - _eligibleAt) >= EligibleTicks)
+      RebuildEligible(tick);
+
+    for (int i = 0; i < _eligible.Count; i++)
+    {
+      var player = _eligible[i];
+      if (!player.IsValid)
+      {
+        _eligibleDirty = true;
+        continue;
+      }
+
+      int slot = player.Slot;
+      var wanted = Get(player).Key == "inspect" ? PlayerButtons.Inspect : PlayerButtons.Use;
+
+      if (!Util.TryGetButtons(player, out var buttons))
       {
         _oldButtons[slot] = 0;
         continue;
@@ -498,6 +534,7 @@ public partial class WardenMarker : BasePlugin, IPluginConfig<WardenMarkerConfig
 
   private void Remember(CCSPlayerController player)
   {
+    _eligibleDirty = true;
     ulong steamId = SteamId(player);
     if (steamId == 0)
       return;

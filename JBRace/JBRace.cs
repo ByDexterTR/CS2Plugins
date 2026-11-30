@@ -73,7 +73,6 @@ public class JBRace : BasePlugin, IPluginConfig<JBRaceConfig>
       () => Localizer["menu.scroll"],
       () => Localizer["menu.select"],
       () => Localizer["menu.exit"]);
-    HudGuard.Install(this);
     RegisterListener<OnTick>(OnTickCheckFinish);
     RegisterEventHandler<EventRoundStart>(OnRoundStart);
     RegisterListener<OnMapStart>(OnMapStart);

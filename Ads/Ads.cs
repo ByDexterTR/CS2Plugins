@@ -131,8 +131,6 @@ public partial class Ads : BasePlugin
       () => Localizer["menu.select"],
       () => Localizer["menu.exit"]);
 
-    HudGuard.Install(this);
-
     _storage = _json;
     RegisterCommands();
 
@@ -370,19 +368,45 @@ public partial class Ads : BasePlugin
     ResetQueues();
   }
 
-  private void OnCheckTransmit(CCheckTransmitInfoList infoList)
+  private int _slotOffset = -1;
+
+  private static unsafe void HideBit(uint* bits, uint* dont, int index)
+  {
+    if (index <= 0)
+      return;
+
+    uint mask = 1u << (index & 31);
+    int word = index >> 5;
+    if ((bits[word] & mask) == 0)
+      return;
+
+    bits[word] &= ~mask;
+    if (dont != null)
+      dont[word] |= mask;
+  }
+
+  private unsafe void OnCheckTransmit(CCheckTransmitInfoList infoList)
   {
     if (_screenTextCount == 0 && _hiddenEntities.Count == 0)
       return;
 
-    foreach ((CCheckTransmitInfo info, CCSPlayerController? viewer) in infoList)
-    {
-      if (viewer == null || !viewer.IsValid)
-        continue;
+    if (_slotOffset < 0)
+      _slotOffset = GameData.GetOffset("CheckTransmitPlayerSlot");
 
-      int viewerSlot = viewer.Slot;
+    nint* list = (nint*)infoList.Handle;
+    nint* entries = (nint*)list[0];
+    int count = (int)list[1];
+    int tick = Server.TickCount;
+
+    for (int k = 0; k < count; k++)
+    {
+      nint entry = entries[k];
+      int viewerSlot = *(int*)(entry + _slotOffset);
       if ((uint)viewerSlot >= MaxSlots)
         continue;
+
+      uint* bits = *(uint**)entry;
+      uint* dont = *(uint**)(entry + 8);
 
       if (_screenTextCount > 0)
       {
@@ -390,28 +414,35 @@ public partial class Ads : BasePlugin
         {
           int index = _screenTextIndex[slot];
           if (index != 0 && slot != viewerSlot)
-            Transmit.Hide(info, index);
+            HideBit(bits, dont, index);
         }
       }
 
       if (_hiddenEntities.Count == 0)
         continue;
 
-      int tick = Server.TickCount;
       int at = _visAt[viewerSlot];
       bool refresh = at == 0 || tick < at || tick - at >= VisRefreshTicks;
+      CCSPlayerController? viewer = null;
+
       if (refresh)
+      {
+        viewer = Utilities.GetPlayerFromSlot(viewerSlot);
+        if (viewer == null || !viewer.IsValid)
+          continue;
+
         _visAt[viewerSlot] = tick == 0 ? 1 : tick;
+      }
 
       foreach (var placed in _hiddenEntities)
       {
         if (refresh)
-          placed.Hidden[viewerSlot] = !CanSee(viewer, placed.Flag, placed.IgnoreFlag);
+          placed.Hidden[viewerSlot] = !CanSee(viewer!, placed.Flag, placed.IgnoreFlag);
 
         if (!placed.Hidden[viewerSlot] || placed.Entity == null || !placed.Entity.IsValid)
           continue;
 
-        Transmit.Hide(info, placed.Entity);
+        HideBit(bits, dont, (int)placed.Entity.Index);
       }
     }
   }

@@ -115,7 +115,6 @@ public partial class CommandMaker : BasePlugin, IPluginConfig<CommandMakerConfig
       () => Localizer["menu.exit"]);
 
     RegisterListener<OnServerPrecacheResources>(OnPrecacheResources);
-    HudGuard.Install(this);
     RegisterListener<OnTick>(OnTick);
     RegisterListener<OnEntityTakeDamagePre>(OnEntityDamage);
     RegisterEventHandler<EventPlayerDisconnect>(OnPlayerDisconnect);

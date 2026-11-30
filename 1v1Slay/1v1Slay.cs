@@ -55,7 +55,6 @@ public class OneVOneSlay : BasePlugin, IPluginConfig<OneVOneSlayConfig>
     RegisterEventHandler<EventPlayerDeath>(OnPlayerDeath);
     RegisterEventHandler<EventPlayerSpawn>(OnPlayerSpawn);
     RegisterEventHandler<EventRoundEnd>(OnRoundEnd);
-    HudGuard.Install(this);
     RegisterListener<OnTick>(OnTickHud);
   }
 
@@ -112,7 +111,7 @@ public class OneVOneSlay : BasePlugin, IPluginConfig<OneVOneSlayConfig>
       {
         if (player.IsValid && !player.IsBot && !HudGuard.Blocked(player))
         {
-          HudGuard.Send(player, _hudHtml);
+          player.PrintToCenterHtml(_hudHtml);
         }
       }
     }

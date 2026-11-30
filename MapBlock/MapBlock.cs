@@ -102,7 +102,6 @@ public class MapBlock : BasePlugin, IPluginConfig<MapBlockConfig>
   private List<FencePlacement> _mapPlacements = new();
   private string _loadedMap = string.Empty;
   private bool _editMode;
-  private CCSGameRulesProxy? _gameRulesProxy;
 
   private WasdMenuManager _menus = null!;
 
@@ -198,7 +197,6 @@ public class MapBlock : BasePlugin, IPluginConfig<MapBlockConfig>
   {
     _active.Clear();
     _editMode = false;
-    _gameRulesProxy = null;
     LoadPlacements();
   }
 
@@ -206,7 +204,6 @@ public class MapBlock : BasePlugin, IPluginConfig<MapBlockConfig>
   {
     _active.Clear();
     _editMode = false;
-    _gameRulesProxy = null;
   }
 
   private HookResult OnRoundStart(EventRoundStart @event, GameEventInfo info)
@@ -461,17 +458,9 @@ public class MapBlock : BasePlugin, IPluginConfig<MapBlockConfig>
     Announce();
   }
 
-  private CCSGameRules? GameRules()
+  private static bool IsWarmup()
   {
-    if (_gameRulesProxy == null || !_gameRulesProxy.IsValid)
-      _gameRulesProxy = Utilities.FindAllEntitiesByDesignerName<CCSGameRulesProxy>("cs_gamerules").FirstOrDefault();
-
-    return _gameRulesProxy?.GameRules;
-  }
-
-  private bool IsWarmup()
-  {
-    var rules = GameRules();
+    var rules = Utilities.GetGameRules();
     return rules == null || rules.WarmupPeriod;
   }
 

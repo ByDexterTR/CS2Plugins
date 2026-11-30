@@ -350,8 +350,6 @@ public partial class JBLaserWar : BasePlugin, IPluginConfig<JBLaserWarConfig>
       () => Localizer["menu.select"],
       () => Localizer["menu.exit"]);
 
-    HudGuard.Install(this);
-
     foreach (var name in Util.Split(Config.Commands))
       AddCommand(name, "LaserWar menusunu acar", OnLaserWarCommand);
 

@@ -145,23 +145,18 @@ public partial class Ads
   private ConVar<string>? _hostname;
   private ConVar<string>? _ip;
   private ConVar<int>? _port;
-  private CCSGameRulesProxy? _rulesProxy;
   private CTeam? _teamT;
   private CTeam? _teamCt;
 
   private void ClearEntityCache()
   {
-    _rulesProxy = null;
     _teamT = null;
     _teamCt = null;
   }
 
-  private int RoundNumber()
+  private static int RoundNumber()
   {
-    if (_rulesProxy == null || !_rulesProxy.IsValid)
-      _rulesProxy = Utilities.FindAllEntitiesByDesignerName<CCSGameRulesProxy>("cs_gamerules").FirstOrDefault();
-
-    var rules = _rulesProxy?.GameRules;
+    var rules = Utilities.GetGameRules();
     return rules == null ? 1 : rules.TotalRoundsPlayed + 1;
   }
 

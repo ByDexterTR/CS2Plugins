@@ -79,7 +79,6 @@ public class Sustum : BasePlugin, IPluginConfig<SustumConfig>
         AddCommandListener("say_team", OnPlayerChat);
         RegisterEventHandler<EventWeaponFire>(OnWeaponFire, HookMode.Post);
         RegisterEventHandler<EventPlayerDisconnect>(OnPlayerDisconnect);
-        HudGuard.Install(this);
         RegisterListener<OnTick>(OnTickHud);
 
         foreach (var name in Util.Split(Config.CtSustumCommands))
@@ -195,7 +194,7 @@ public class Sustum : BasePlugin, IPluginConfig<SustumConfig>
             foreach (var player in Util.Players())
             {
                 if (player.IsValid && !HudGuard.Blocked(player))
-                    HudGuard.Send(player, _hudHtml);
+                    player.PrintToCenterHtml(_hudHtml);
             }
         }
     }
