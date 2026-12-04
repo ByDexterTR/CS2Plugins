@@ -2,21 +2,31 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using CounterStrikeSharp.API;
 using CounterStrikeSharp.API.Core;
-using CounterStrikeSharp.API.Modules.Utils;
 using Microsoft.Extensions.Logging;
 
 namespace TeamShuffle;
 
 public class PlayerStats
 {
+  public const int CurrentVersion = 2;
+
   [JsonPropertyName("version")]
   public int Version { get; set; } = 1;
 
   [JsonPropertyName("updated")]
   public long Updated { get; set; }
 
+  [JsonPropertyName("played")]
+  public long PlayedAt { get; set; }
+
   [JsonPropertyName("rounds")]
   public int Rounds { get; set; }
+
+  [JsonPropertyName("mu")]
+  public double Mu { get; set; }
+
+  [JsonPropertyName("sigma")]
+  public double Sigma { get; set; }
 
   [JsonPropertyName("kills")]
   public int Kills { get; set; }
@@ -27,8 +37,8 @@ public class PlayerStats
   [JsonPropertyName("assists")]
   public int Assists { get; set; }
 
-  [JsonPropertyName("damage")]
-  public float Damage { get; set; }
+  [JsonPropertyName("flash_assists")]
+  public int FlashAssists { get; set; }
 
   [JsonPropertyName("mvp")]
   public int Mvp { get; set; }
@@ -36,11 +46,20 @@ public class PlayerStats
   [JsonPropertyName("first_kills")]
   public int FirstKills { get; set; }
 
-  [JsonPropertyName("shots")]
-  public int Shots { get; set; }
+  [JsonPropertyName("first_deaths")]
+  public int FirstDeaths { get; set; }
 
-  [JsonPropertyName("hits")]
-  public Dictionary<string, int> Hits { get; set; } = [];
+  [JsonPropertyName("traded")]
+  public int Traded { get; set; }
+
+  [JsonPropertyName("damage_types")]
+  public Dictionary<string, int> DamageTypes { get; set; } = [];
+
+  [JsonPropertyName("kill_zones")]
+  public Dictionary<string, int> KillZones { get; set; } = [];
+
+  [JsonPropertyName("kill_types")]
+  public Dictionary<string, int> KillTypes { get; set; } = [];
 
   [JsonPropertyName("multi_kills")]
   public Dictionary<string, int> MultiKills { get; set; } = [];
@@ -49,46 +68,40 @@ public class PlayerStats
   public Dictionary<string, int> Clutches { get; set; } = [];
 
   [JsonIgnore]
-  public int LifeKills;
+  public bool Dirty;
 
-  [JsonIgnore]
-  public bool Played;
-
-  public bool Empty() => Rounds == 0 && Kills == 0 && Shots == 0 && Damage <= 0f;
-
-  public int Hit(string group) => Hits.TryGetValue(group, out int value) ? value : 0;
-
-  public int TotalHits()
-  {
-    int total = 0;
-
-    foreach (int value in Hits.Values)
-      total += value;
-
-    return total;
-  }
-
-  public float WeightedClutches() =>
-    Bucket(Clutches, "2") + Bucket(Clutches, "3") * 2f + Bucket(Clutches, "4") * 3f + Bucket(Clutches, "5") * 5f;
+  public bool Empty() => Rounds == 0 && Kills == 0 && Deaths == 0;
 
   public static int Bucket(Dictionary<string, int> source, string key) =>
     source.TryGetValue(key, out int value) ? value : 0;
 
   public static void Add(Dictionary<string, int> source, string key, int amount = 1) =>
     source[key] = Bucket(source, key) + amount;
+
+  public static void Merge(Dictionary<string, int> target, Dictionary<string, int> source)
+  {
+    foreach (var (key, value) in source)
+      Add(target, key, value);
+  }
 }
 
 public partial class TeamShuffle
 {
-  private const int ShrinkRounds = 5;
-
   private const float AutosaveInterval = 300f;
+
+  private const double RatingScale = 0.1;
+
+  private const int SeedRounds = 60;
+
+  private const double SeedSwing = 0.1;
 
   private static readonly JsonSerializerOptions StatsJson = new() { WriteIndented = true };
 
+  private static readonly object WriteLock = new();
+
   private readonly HashSet<ulong> loadedStats = [];
-  private readonly Dictionary<CsTeam, (int UserId, int Enemies)> clutchCandidates = new();
-  private bool roundFirstKillTaken;
+  private readonly Dictionary<ulong, int> pendingLoads = new();
+  private int loadSequence;
 
   private string StatsDirectory => Path.Combine(ModuleDirectory, "players");
 
@@ -104,6 +117,62 @@ public partial class TeamShuffle
     _ => "other"
   };
 
+  private double PriorVariance => model.Noise / Config.RatingPriorRounds;
+
+  private PlayerStats NewStats() => new()
+  {
+    Version = PlayerStats.CurrentVersion,
+    Mu = model.Mean,
+    Sigma = Math.Sqrt(PriorVariance)
+  };
+
+  private void Seed(PlayerStats entry)
+  {
+    double precision = 1.0 / PriorVariance;
+    double mean = model.Mean;
+
+    if (entry.Rounds > 0)
+    {
+      double observed = Math.Min(entry.Rounds, SeedRounds) / model.Noise;
+      double score = model.Mean + SeedSwing * (entry.Kills - entry.Deaths) / entry.Rounds;
+
+      mean = (mean * precision + score * observed) / (precision + observed);
+      precision += observed;
+    }
+
+    entry.Mu = mean;
+    entry.Sigma = Math.Sqrt(1.0 / precision);
+    entry.PlayedAt = entry.PlayedAt > 0 ? entry.PlayedAt : entry.Updated;
+    entry.Version = PlayerStats.CurrentVersion;
+    entry.Dirty = true;
+  }
+
+  private void Observe(PlayerStats entry, double score, long now)
+  {
+    double prior = PriorVariance;
+    double variance = entry.Sigma * entry.Sigma;
+
+    if (entry.PlayedAt > 0 && now > entry.PlayedAt)
+      variance += prior * (now - entry.PlayedAt) / 86400.0 / Config.RatingInactiveDays;
+
+    double memory = Config.RatingMemoryRounds;
+    variance = Math.Min(variance + model.Noise / (memory * memory), prior);
+
+    double residual = score - entry.Mu;
+    double gain = variance / (variance + model.Noise);
+
+    entry.Mu += gain * residual;
+    entry.Sigma = Math.Sqrt((1.0 - gain) * variance);
+    entry.PlayedAt = now;
+    entry.Rounds++;
+    entry.Dirty = true;
+
+    LearnPopulation(score, residual * residual - variance);
+  }
+
+  private float Rating(PlayerStats entry) =>
+    (float)Math.Max(0.05, 1.0 + (entry.Mu - model.Mean) / RatingScale);
+
   private void LoadStats(CCSPlayerController player)
   {
     ulong steamId = Util.SteamId(player);
@@ -114,6 +183,8 @@ public partial class TeamShuffle
       return;
 
     string path = StatsFile(steamId);
+    int token = ++loadSequence;
+    pendingLoads[steamId] = token;
 
     Task.Run(() =>
     {
@@ -127,13 +198,27 @@ public partial class TeamShuffle
       catch (Exception ex)
       {
         Logger.LogError("TeamShuffle: {File} okunamadi: {Message}", path, ex.Message);
+        return;
       }
 
-      if (loaded == null)
-        return;
-
-      Server.NextFrame(() => MergeLoaded(steamId, loaded));
+      Server.NextFrame(() => FinishLoad(steamId, token, loaded));
     });
+  }
+
+  private void FinishLoad(ulong steamId, int token, PlayerStats? loaded)
+  {
+    if (!pendingLoads.TryGetValue(steamId, out int current) || current != token)
+      return;
+
+    pendingLoads.Remove(steamId);
+
+    if (loaded == null)
+      return;
+
+    if (loaded.Version < PlayerStats.CurrentVersion || loaded.Sigma <= 0.0)
+      Seed(loaded);
+
+    MergeLoaded(steamId, loaded);
   }
 
   private void MergeLoaded(ulong steamId, PlayerStats loaded)
@@ -144,38 +229,46 @@ public partial class TeamShuffle
       return;
     }
 
+    double prior = 1.0 / PriorVariance;
+    double stored = 1.0 / (loaded.Sigma * loaded.Sigma);
+    double fresh = 1.0 / (live.Sigma * live.Sigma);
+    double fused = stored + fresh - prior;
+
+    if (live.Rounds > 0 && fused > 0.0)
+    {
+      loaded.Mu = (loaded.Mu * stored + live.Mu * fresh - model.Mean * prior) / fused;
+      loaded.Sigma = Math.Sqrt(1.0 / fused);
+    }
+
     loaded.Rounds += live.Rounds;
     loaded.Kills += live.Kills;
     loaded.Deaths += live.Deaths;
     loaded.Assists += live.Assists;
-    loaded.Damage += live.Damage;
+    loaded.FlashAssists += live.FlashAssists;
     loaded.Mvp += live.Mvp;
     loaded.FirstKills += live.FirstKills;
-    loaded.Shots += live.Shots;
+    loaded.FirstDeaths += live.FirstDeaths;
+    loaded.Traded += live.Traded;
+    loaded.PlayedAt = Math.Max(loaded.PlayedAt, live.PlayedAt);
 
-    foreach (var (key, value) in live.Hits)
-      PlayerStats.Add(loaded.Hits, key, value);
+    PlayerStats.Merge(loaded.DamageTypes, live.DamageTypes);
+    PlayerStats.Merge(loaded.KillZones, live.KillZones);
+    PlayerStats.Merge(loaded.KillTypes, live.KillTypes);
+    PlayerStats.Merge(loaded.MultiKills, live.MultiKills);
+    PlayerStats.Merge(loaded.Clutches, live.Clutches);
 
-    foreach (var (key, value) in live.MultiKills)
-      PlayerStats.Add(loaded.MultiKills, key, value);
-
-    foreach (var (key, value) in live.Clutches)
-      PlayerStats.Add(loaded.Clutches, key, value);
-
-    loaded.LifeKills = live.LifeKills;
-    loaded.Played = live.Played;
+    loaded.Dirty = loaded.Dirty || live.Dirty;
 
     stats[steamId] = loaded;
   }
 
   private void SaveStats(ulong steamId, PlayerStats entry)
   {
-    if (steamId == 0UL || entry.Empty())
+    if (steamId == 0UL || !entry.Dirty || entry.Empty())
       return;
 
     entry.Updated = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
 
-    string directory = StatsDirectory;
     string path = StatsFile(steamId);
     string payload;
 
@@ -189,12 +282,23 @@ public partial class TeamShuffle
       return;
     }
 
+    entry.Dirty = false;
+    WriteFile(path, payload);
+  }
+
+  private void WriteFile(string path, string payload)
+  {
     Task.Run(() =>
     {
       try
       {
-        Directory.CreateDirectory(directory);
-        File.WriteAllText(path, payload);
+        lock (WriteLock)
+        {
+          Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+          string temp = path + ".tmp";
+          File.WriteAllText(temp, payload);
+          File.Move(temp, path, true);
+        }
       }
       catch (Exception ex)
       {
@@ -206,176 +310,26 @@ public partial class TeamShuffle
   private void SaveAll()
   {
     foreach (var (steamId, entry) in stats)
-      SaveStats(steamId, entry);
-  }
-
-  private void CountShot(CCSPlayerController? player)
-  {
-    var entry = GetStats(player);
-    if (entry == null)
-      return;
-
-    entry.Shots++;
-  }
-
-  private void CountHit(CCSPlayerController? attacker, int hitGroup, int damage)
-  {
-    var entry = GetStats(attacker);
-    if (entry == null)
-      return;
-
-    entry.Damage += damage;
-    PlayerStats.Add(entry.Hits, HitGroup(hitGroup));
-  }
-
-  private void CountKill(CCSPlayerController? killer, CCSPlayerController? victim, CCSPlayerController? assister)
-  {
-    var victimEntry = GetStats(victim);
-    if (victimEntry != null)
     {
-      victimEntry.Deaths++;
-      BucketLife(victimEntry);
+      if (!pendingLoads.ContainsKey(steamId))
+        SaveStats(steamId, entry);
     }
 
-    var killerEntry = GetStats(killer);
-    if (killerEntry != null)
-    {
-      killerEntry.Kills++;
-      killerEntry.LifeKills++;
-
-      if (!roundFirstKillTaken)
-        killerEntry.FirstKills++;
-    }
-
-    roundFirstKillTaken = true;
-
-    var assistEntry = GetStats(assister);
-    if (assistEntry != null)
-    {
-      assistEntry.Assists++;
-    }
-
-    TrackClutch();
-  }
-
-  private static void BucketLife(PlayerStats entry)
-  {
-    if (entry.LifeKills >= 2)
-      PlayerStats.Add(entry.MultiKills, Math.Min(entry.LifeKills, 5).ToString());
-
-    entry.LifeKills = 0;
-  }
-
-  private void TrackClutch()
-  {
-    foreach (var team in new[] { CsTeam.Terrorist, CsTeam.CounterTerrorist })
-    {
-      if (clutchCandidates.ContainsKey(team))
-        continue;
-
-      CCSPlayerController? last = null;
-      int alive = 0;
-      int enemies = 0;
-
-      foreach (var player in Utilities.GetPlayers())
-      {
-        if (!IsPlaying(player) || !Util.IsAlive(player))
-          continue;
-
-        if (player.Team == team)
-        {
-          alive++;
-          last = player;
-        }
-        else
-        {
-          enemies++;
-        }
-      }
-
-      if (alive == 1 && enemies >= 2 && last != null)
-        clutchCandidates[team] = (Util.UserId(last), Math.Min(enemies, 5));
-    }
-  }
-
-  private void CommitClutch(int winner)
-  {
-    var team = (CsTeam)winner;
-
-    if (clutchCandidates.TryGetValue(team, out var candidate))
-    {
-      var entry = GetStats(Util.FromUserId(candidate.UserId));
-
-      if (entry != null)
-      {
-        PlayerStats.Add(entry.Clutches, candidate.Enemies.ToString());
-      }
-    }
-
-    clutchCandidates.Clear();
-  }
-
-  private void CommitRound()
-  {
-    foreach (var entry in stats.Values)
-    {
-      BucketLife(entry);
-
-      if (!entry.Played)
-        continue;
-
-      entry.Rounds++;
-      entry.Played = false;
-    }
-  }
-
-  private float BaseRating(PlayerStats entry)
-  {
-    if (entry.Rounds <= 0)
-      return 0f;
-
-    int totalHits = entry.TotalHits();
-    float aim = totalHits > 0 ? (float)entry.Hit("head") / (totalHits + 20) : 0f;
-
-    return entry.Damage / entry.Rounds * Config.ShuffleDamageRating
-      + (float)entry.Kills / entry.Rounds * Config.ShuffleKillRating
-      + (float)entry.Mvp / entry.Rounds * Config.ShuffleMvpRating
-      + entry.WeightedClutches() / entry.Rounds * Config.ShuffleClutchRating
-      + aim * Config.ShuffleAimRating;
+    SaveModel();
   }
 
   private List<(CCSPlayerController Player, float Rating)> Rated(List<CCSPlayerController> players)
   {
-    var raw = new List<(CCSPlayerController Player, float Base, int Rounds)>(players.Count);
+    var rated = new List<(CCSPlayerController Player, float Rating)>(players.Count);
 
     foreach (var player in players)
     {
       ulong key = Util.SteamId(player);
-
-      if (key != 0UL && stats.TryGetValue(key, out var entry) && entry.Rounds > 0)
-        raw.Add((player, BaseRating(entry), entry.Rounds));
-      else
-        raw.Add((player, 0f, 0));
+      float rating = key != 0UL && stats.TryGetValue(key, out var entry) ? Rating(entry) : 1f;
+      rated.Add((player, rating));
     }
 
-    float average = 0f;
-    int known = 0;
-
-    foreach (var item in raw)
-    {
-      if (item.Rounds > 0)
-      {
-        average += item.Base;
-        known++;
-      }
-    }
-
-    average = known > 0 ? average / known : 0f;
-
-    return raw
-      .Select(e => (e.Player, Rating: e.Rounds > 0
-        ? (e.Rounds * e.Base + ShrinkRounds * average) / (e.Rounds + ShrinkRounds)
-        : average))
+    return rated
       .OrderByDescending(e => e.Rating)
       .ThenBy(_ => Random.Shared.Next())
       .ToList();

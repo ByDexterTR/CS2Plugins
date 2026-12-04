@@ -3,13 +3,18 @@ using CounterStrikeSharp.API;
 using CounterStrikeSharp.API.Core;
 using CounterStrikeSharp.API.Modules.Commands;
 using CounterStrikeSharp.API.Modules.Cvars;
+using CounterStrikeSharp.API.Modules.Extensions;
 using CounterStrikeSharp.API.Modules.Utils;
+using Microsoft.Extensions.Logging;
 using static CounterStrikeSharp.API.Core.Listeners;
 
 namespace TeamShuffle;
 
 public class TeamShuffleConfig : BasePluginConfig
 {
+  [JsonPropertyName("ConfigVersion")]
+  public override int Version { get; set; } = 2;
+
   [JsonPropertyName("shuffle_mode")]
   public string ShuffleMode { get; set; } = "points";
 
@@ -58,20 +63,47 @@ public class TeamShuffleConfig : BasePluginConfig
   [JsonPropertyName("shuffle_limitteams")]
   public int ShuffleLimitTeams { get; set; } = 2;
 
-  [JsonPropertyName("shuffle_damage_rating")]
-  public int ShuffleDamageRating { get; set; } = 1;
+  [JsonPropertyName("rating_prior_rounds")]
+  public int RatingPriorRounds { get; set; } = 30;
 
-  [JsonPropertyName("shuffle_kill_rating")]
-  public int ShuffleKillRating { get; set; } = 50;
+  [JsonPropertyName("rating_memory_rounds")]
+  public int RatingMemoryRounds { get; set; } = 500;
 
-  [JsonPropertyName("shuffle_mvp_rating")]
-  public int ShuffleMvpRating { get; set; } = 25;
+  [JsonPropertyName("rating_inactive_days")]
+  public int RatingInactiveDays { get; set; } = 30;
 
-  [JsonPropertyName("shuffle_clutch_rating")]
-  public int ShuffleClutchRating { get; set; } = 40;
+  [JsonPropertyName("rating_economy_weight")]
+  public float RatingEconomyWeight { get; set; } = 0.35f;
 
-  [JsonPropertyName("shuffle_aim_rating")]
-  public int ShuffleAimRating { get; set; } = 60;
+  [JsonPropertyName("rating_health_weight")]
+  public float RatingHealthWeight { get; set; } = 0.3f;
+
+  [JsonPropertyName("rating_style_weight")]
+  public float RatingStyleWeight { get; set; } = 1f;
+
+  [JsonPropertyName("rating_damage_share")]
+  public float RatingDamageShare { get; set; } = 0.35f;
+
+  [JsonPropertyName("rating_flash_share")]
+  public float RatingFlashShare { get; set; } = 0.15f;
+
+  [JsonPropertyName("rating_trade_window")]
+  public float RatingTradeWindow { get; set; } = 4f;
+
+  [JsonPropertyName("rating_trade_refund")]
+  public float RatingTradeRefund { get; set; } = 0.5f;
+
+  [JsonPropertyName("rating_multikill_bonus")]
+  public float RatingMultiKillBonus { get; set; } = 0.03f;
+
+  [JsonPropertyName("rating_clutch_bonus")]
+  public float RatingClutchBonus { get; set; } = 0.04f;
+
+  [JsonPropertyName("rating_round_end_share")]
+  public float RatingRoundEndShare { get; set; } = 0.5f;
+
+  [JsonPropertyName("rating_learn")]
+  public bool RatingLearn { get; set; } = true;
 
   [JsonPropertyName("shuffle_tolerance_ratio")]
   public float ShuffleToleranceRatio { get; set; } = 0.15f;
@@ -83,18 +115,19 @@ public class TeamShuffleConfig : BasePluginConfig
 public partial class TeamShuffle : BasePlugin, IPluginConfig<TeamShuffleConfig>
 {
   public override string ModuleName => "TeamShuffle";
-  public override string ModuleVersion => "1.0.4";
+  public override string ModuleVersion => "1.0.5";
   public override string ModuleAuthor => "ByDexter";
   public override string ModuleDescription => "https://github.com/ByDexterTR/CS2Plugins";
 
   private const string BlockSound = "EndMatch.ItemRevealSingle";
+
+  private const int CurrentConfigVersion = 2;
 
   private string ChatPrefix => Localizer["chat_prefix"];
 
   public TeamShuffleConfig Config { get; set; } = new();
 
   private readonly Dictionary<ulong, PlayerStats> stats = new();
-  private readonly Dictionary<int, int> health = new();
   private readonly Dictionary<int, CsTeam> planned = new();
   private int lastWinner;
   private int winStreak;
@@ -103,21 +136,39 @@ public partial class TeamShuffle : BasePlugin, IPluginConfig<TeamShuffleConfig>
   private bool wasWarmup = true;
   private bool pistolRound;
   private bool roundLive;
-  private ConVar? cvHalftime;
-  private ConVar? cvMaxRounds;
+  private CCSGameRulesProxy? gameRulesProxy;
+  private ConVar<bool>? cvHalftime;
+  private ConVar<int>? cvMaxRounds;
+  private ConVar<float>? cvJoinGraceTime;
+  private readonly HashSet<uint> spawnedThisRound = [];
+  private int upgradedFrom;
 
   public void OnConfigParsed(TeamShuffleConfig config)
   {
+    if (config.Version < CurrentConfigVersion)
+    {
+      upgradedFrom = Math.Max(1, config.Version);
+      config.Version = CurrentConfigVersion;
+    }
+
     config.ShuffleStreakRound = Math.Max(1, config.ShuffleStreakRound);
     config.ShuffleIntervalRound = Math.Max(1, config.ShuffleIntervalRound);
     config.ShuffleMinPlayers = Math.Max(2, config.ShuffleMinPlayers);
     config.ShuffleLimitTeams = Math.Max(2, config.ShuffleLimitTeams);
     config.ShufflePriority = Math.Clamp(config.ShufflePriority, 0, 3);
-    config.ShuffleDamageRating = Math.Max(1, config.ShuffleDamageRating);
-    config.ShuffleKillRating = Math.Max(1, config.ShuffleKillRating);
-    config.ShuffleMvpRating = Math.Max(1, config.ShuffleMvpRating);
-    config.ShuffleClutchRating = Math.Max(0, config.ShuffleClutchRating);
-    config.ShuffleAimRating = Math.Max(0, config.ShuffleAimRating);
+    config.RatingPriorRounds = Math.Max(1, config.RatingPriorRounds);
+    config.RatingMemoryRounds = Math.Max(10, config.RatingMemoryRounds);
+    config.RatingInactiveDays = Math.Max(1, config.RatingInactiveDays);
+    config.RatingEconomyWeight = Math.Clamp(config.RatingEconomyWeight, 0f, 1f);
+    config.RatingHealthWeight = Math.Clamp(config.RatingHealthWeight, 0f, 1f);
+    config.RatingStyleWeight = Math.Clamp(config.RatingStyleWeight, 0f, 3f);
+    config.RatingDamageShare = Math.Clamp(config.RatingDamageShare, 0f, 0.9f);
+    config.RatingFlashShare = Math.Clamp(config.RatingFlashShare, 0f, 0.9f - config.RatingDamageShare);
+    config.RatingTradeWindow = Math.Clamp(config.RatingTradeWindow, 0f, 10f);
+    config.RatingTradeRefund = Math.Clamp(config.RatingTradeRefund, 0f, 1f);
+    config.RatingMultiKillBonus = Math.Clamp(config.RatingMultiKillBonus, 0f, 0.5f);
+    config.RatingClutchBonus = Math.Clamp(config.RatingClutchBonus, 0f, 0.5f);
+    config.RatingRoundEndShare = Math.Clamp(config.RatingRoundEndShare, 0f, 1f);
     config.ShufflePointsRatio = Math.Clamp(config.ShufflePointsRatio, 0.01f, 10f);
     config.ShufflePointsMinRound = Math.Max(0, config.ShufflePointsMinRound);
     config.ShuffleToleranceRatio = Math.Clamp(config.ShuffleToleranceRatio, 0f, 10f);
@@ -127,7 +178,6 @@ public partial class TeamShuffle : BasePlugin, IPluginConfig<TeamShuffleConfig>
   public override void Load(bool hotReload)
   {
     RegisterEventHandler<EventPlayerHurt>(OnPlayerHurt);
-    RegisterEventHandler<EventWeaponFire>(OnWeaponFire);
     RegisterEventHandler<EventPlayerSpawn>(OnPlayerSpawn);
     RegisterEventHandler<EventPlayerDeath>(OnPlayerDeath);
     RegisterEventHandler<EventPlayerDisconnect>(OnPlayerDisconnect);
@@ -135,6 +185,9 @@ public partial class TeamShuffle : BasePlugin, IPluginConfig<TeamShuffleConfig>
     RegisterEventHandler<EventWarmupEnd>(OnWarmupEnd);
     RegisterEventHandler<EventRoundPrestart>(OnRoundPrestart);
     RegisterEventHandler<EventRoundStart>(OnRoundStart);
+    RegisterEventHandler<EventRoundFreezeEnd>(OnRoundFreezeEnd);
+    RegisterEventHandler<EventBombPlanted>(OnBombPlanted);
+    RegisterEventHandler<EventBombDefused>(OnBombDefused);
     RegisterEventHandler<EventRoundEnd>(OnRoundEnd);
     RegisterEventHandler<EventPlayerConnectFull>(OnPlayerConnectFull);
     AddCommandListener("jointeam", OnJoinTeam);
@@ -147,27 +200,59 @@ public partial class TeamShuffle : BasePlugin, IPluginConfig<TeamShuffleConfig>
     foreach (var name in Util.Split(Config.ShuffleDebugCommands))
       AddCommand(name, "Takim gucu dokumu", OnDebugCommand);
 
+    LoadModel();
     ApplyConVars();
     AddTimer(AutosaveInterval, SaveAll, CounterStrikeSharp.API.Modules.Timers.TimerFlags.REPEAT);
 
     Server.NextWorldUpdate(() =>
     {
+      if (upgradedFrom > 0)
+        UpgradeConfig();
+
+      if (currentMap.Length == 0)
+        currentMap = Server.MapName ?? "";
+
       foreach (var player in Utilities.GetPlayers())
       {
-        if (player != null && player.IsValid)
-          LoadStats(player);
+        if (player == null || !player.IsValid)
+          continue;
+
+        LoadStats(player);
       }
     });
   }
 
   public override void Unload(bool hotReload) => SaveAll();
 
+  private void UpgradeConfig()
+  {
+    int from = upgradedFrom;
+    upgradedFrom = 0;
+
+    try
+    {
+      string path = Config.GetConfigPath();
+
+      if (File.Exists(path))
+        File.Copy(path, Path.ChangeExtension(path, $".v{from}.json"), true);
+
+      Config.Update();
+      Logger.LogInformation("TeamShuffle: config surum {From} -> {To} yapisina tasindi", from, CurrentConfigVersion);
+    }
+    catch (Exception ex)
+    {
+      Logger.LogError("TeamShuffle: config yazilamadi: {Message}", ex.Message);
+    }
+  }
+
   private void OnMapStarted(string mapName)
   {
+    currentMap = mapName ?? "";
     roundLive = false;
-    health.Clear();
+    gameRulesProxy = null;
+    spawnedThisRound.Clear();
     planned.Clear();
-    clutchCandidates.Clear();
+    ResetImpact();
 
     lastWinner = 0;
     winStreak = 0;
@@ -187,12 +272,71 @@ public partial class TeamShuffle : BasePlugin, IPluginConfig<TeamShuffleConfig>
     }
   }
 
-  private static CCSGameRules? GameRules() => Utilities.GetGameRules();
+  private CCSGameRules? GameRules()
+  {
+    if (gameRulesProxy == null || !gameRulesProxy.IsValid)
+      gameRulesProxy = Utilities.FindAllEntitiesByDesignerName<CCSGameRulesProxy>("cs_gamerules").FirstOrDefault();
+
+    return gameRulesProxy?.GameRules;
+  }
 
   private bool IsWarmup()
   {
     var rules = GameRules();
     return rules == null || rules.WarmupPeriod;
+  }
+
+  private bool CanSpawnNow()
+  {
+    if (IsWarmup())
+      return true;
+
+    var rules = GameRules();
+    if (rules == null)
+      return false;
+
+    if (rules.FreezePeriod)
+      return true;
+
+    if (!roundLive)
+      return false;
+
+    cvJoinGraceTime ??= ConVar<float>.Find("mp_join_grace_time");
+
+    float grace = cvJoinGraceTime?.Value ?? 15f;
+    float elapsed = Server.CurrentTime - rules.RoundStartTime;
+
+    return elapsed >= 0f && elapsed <= grace;
+  }
+
+  private bool MaySpawn(uint raw) => CanSpawnNow() && (IsWarmup() || !spawnedThisRound.Contains(raw));
+
+  private void TryRespawn(CCSPlayerController player)
+  {
+    if (player == null || !player.IsValid || player.IsBot || player.IsHLTV)
+      return;
+
+    uint raw = player.EntityHandle.Raw;
+    if (!MaySpawn(raw))
+      return;
+
+    static bool Dead(CCSPlayerController? p) =>
+      p != null && p.IsValid && !Util.IsAlive(p)
+      && (p.Team == CsTeam.Terrorist || p.Team == CsTeam.CounterTerrorist);
+
+    Server.NextFrame(() =>
+    {
+      var target = new CHandle<CCSPlayerController>(raw).Value;
+      if (Dead(target))
+        target!.Respawn();
+    });
+
+    AddTimer(0.6f, () =>
+    {
+      var target = new CHandle<CCSPlayerController>(raw).Value;
+      if (Dead(target) && MaySpawn(raw))
+        target!.Respawn();
+    });
   }
 
   private bool IsPistolRound()
@@ -201,11 +345,11 @@ public partial class TeamShuffle : BasePlugin, IPluginConfig<TeamShuffleConfig>
     if (rules == null)
       return false;
 
-    cvHalftime ??= ConVar.Find("mp_halftime");
-    cvMaxRounds ??= ConVar.Find("mp_maxrounds");
+    cvHalftime ??= ConVar<bool>.Find("mp_halftime");
+    cvMaxRounds ??= ConVar<int>.Find("mp_maxrounds");
 
-    bool halftime = cvHalftime?.GetPrimitiveValue<bool>() ?? false;
-    int maxRounds = cvMaxRounds?.GetPrimitiveValue<int>() ?? 0;
+    bool halftime = cvHalftime?.Value ?? false;
+    int maxRounds = cvMaxRounds?.Value ?? 0;
 
     return rules.TotalRoundsPlayed == 0
       || (halftime && maxRounds / 2 == rules.TotalRoundsPlayed)
@@ -281,7 +425,7 @@ public partial class TeamShuffle : BasePlugin, IPluginConfig<TeamShuffleConfig>
 
     if (!stats.TryGetValue(key, out var entry))
     {
-      entry = new PlayerStats();
+      entry = NewStats();
       stats[key] = entry;
     }
 
@@ -290,67 +434,22 @@ public partial class TeamShuffle : BasePlugin, IPluginConfig<TeamShuffleConfig>
 
   private HookResult OnPlayerHurt(EventPlayerHurt @event, GameEventInfo info)
   {
-    if (!roundLive)
-      return HookResult.Continue;
-
-    var attacker = @event.Attacker;
-    var victim = @event.Userid;
-
-    if (attacker == null || !attacker.IsValid || victim == null || !victim.IsValid)
-      return HookResult.Continue;
-
-    if (attacker.Handle == victim.Handle || attacker.TeamNum == victim.TeamNum)
-      return HookResult.Continue;
-
-    CountHit(attacker, @event.Hitgroup, AppliedDamage(victim, @event.Health, @event.DmgHealth));
+    if (impactLive)
+      ImpactHurt(@event);
 
     return HookResult.Continue;
-  }
-
-  private HookResult OnWeaponFire(EventWeaponFire @event, GameEventInfo info)
-  {
-    if (!roundLive)
-      return HookResult.Continue;
-
-    CountShot(@event.Userid);
-
-    return HookResult.Continue;
-  }
-
-  private int AppliedDamage(CCSPlayerController victim, int healthAfter, int reportedDamage)
-  {
-    int victimId = Util.UserId(victim);
-    healthAfter = Math.Max(0, healthAfter);
-    reportedDamage = Math.Max(0, reportedDamage);
-
-    int maxHealth = victim.PlayerPawn.Value?.MaxHealth ?? 100;
-    if (maxHealth <= 0)
-      maxHealth = 100;
-
-    int healthBefore = health.TryGetValue(victimId, out int cached) && cached > healthAfter
-      ? cached
-      : Math.Min(healthAfter + reportedDamage, maxHealth);
-
-    if (victimId >= 0)
-      health[victimId] = healthAfter;
-
-    return Math.Clamp(healthBefore - healthAfter, 0, reportedDamage);
   }
 
   private HookResult OnPlayerSpawn(EventPlayerSpawn @event, GameEventInfo info)
   {
-    int userId = Util.UserId(@event.Userid);
-    if (userId < 0)
+    var spawned = @event.Userid;
+    if (spawned == null || !spawned.IsValid)
       return HookResult.Continue;
 
-    AddTimer(0.2f, () =>
-    {
-      var player = Util.FromUserId(userId);
-      var pawn = player?.PlayerPawn.Value;
+    spawnedThisRound.Add(spawned.EntityHandle.Raw);
 
-      if (pawn != null && pawn.IsValid)
-        health[userId] = pawn.Health;
-    });
+    if (impactLive)
+      ImpactSpawn(spawned);
 
     return HookResult.Continue;
   }
@@ -359,21 +458,23 @@ public partial class TeamShuffle : BasePlugin, IPluginConfig<TeamShuffleConfig>
   {
     var player = @event.Userid;
 
+    if (player != null && player.IsValid)
+      spawnedThisRound.Remove(player.EntityHandle.Raw);
+
     int userId = Util.UserId(player);
     if (userId >= 0)
-    {
-      health.Remove(userId);
       planned.Remove(userId);
-    }
+
+    if (player != null && player.IsValid && impactLive)
+      ImpactLeave(player);
 
     ulong steamId = Util.SteamId(player);
     if (steamId != 0UL)
     {
-      if (stats.TryGetValue(steamId, out var entry))
-      {
+      bool loading = pendingLoads.Remove(steamId);
+
+      if (stats.Remove(steamId, out var entry) && !loading)
         SaveStats(steamId, entry);
-        stats.Remove(steamId);
-      }
 
       loadedStats.Remove(steamId);
     }
@@ -383,26 +484,8 @@ public partial class TeamShuffle : BasePlugin, IPluginConfig<TeamShuffleConfig>
 
   private HookResult OnPlayerDeath(EventPlayerDeath @event, GameEventInfo info)
   {
-    int victimId = Util.UserId(@event.Userid);
-    if (victimId >= 0)
-      health[victimId] = 0;
-
-    if (!roundLive)
-      return HookResult.Continue;
-
-    var attacker = @event.Attacker;
-    var victim = @event.Userid;
-
-    if (victim == null || !victim.IsValid)
-      return HookResult.Continue;
-
-    bool enemyKill = attacker != null && attacker.IsValid
-      && attacker.Handle != victim.Handle && attacker.TeamNum != victim.TeamNum;
-
-    var assister = @event.Assister;
-    bool enemyAssist = assister != null && assister.IsValid && assister.TeamNum != victim.TeamNum;
-
-    CountKill(enemyKill ? attacker : null, victim, enemyAssist ? assister : null);
+    if (impactLive)
+      ImpactKill(@event);
 
     return HookResult.Continue;
   }
@@ -427,6 +510,7 @@ public partial class TeamShuffle : BasePlugin, IPluginConfig<TeamShuffleConfig>
     if (entry != null)
     {
       entry.Mvp++;
+      entry.Dirty = true;
     }
 
     return HookResult.Continue;
@@ -452,6 +536,8 @@ public partial class TeamShuffle : BasePlugin, IPluginConfig<TeamShuffleConfig>
 
   private HookResult OnRoundPrestart(EventRoundPrestart @event, GameEventInfo info)
   {
+    spawnedThisRound.Clear();
+
     if (IsWarmup())
     {
       planned.Clear();
@@ -485,14 +571,7 @@ public partial class TeamShuffle : BasePlugin, IPluginConfig<TeamShuffleConfig>
 
   private HookResult OnRoundStart(EventRoundStart @event, GameEventInfo info)
   {
-    foreach (var entry in stats.Values)
-    {
-      entry.LifeKills = 0;
-      entry.Played = false;
-    }
-
-    clutchCandidates.Clear();
-    roundFirstKillTaken = false;
+    ResetImpact();
 
     if (IsWarmup())
     {
@@ -504,15 +583,14 @@ public partial class TeamShuffle : BasePlugin, IPluginConfig<TeamShuffleConfig>
     pistolRound = IsPistolRound();
     roundLive = true;
 
+    if (pistolRound)
+    {
+      winStreak = 0;
+      lastWinner = 0;
+    }
+
     if (wasWarmup)
       LeaveWarmup();
-
-    foreach (var player in Utilities.GetPlayers())
-    {
-      var entry = IsPlaying(player) ? GetStats(player) : null;
-      if (entry != null)
-        entry.Played = true;
-    }
 
     return HookResult.Continue;
   }
@@ -524,8 +602,7 @@ public partial class TeamShuffle : BasePlugin, IPluginConfig<TeamShuffleConfig>
 
     int winner = @event.Winner;
 
-    CommitClutch(winner);
-    CommitRound();
+    ImpactEnd(winner);
     roundLive = false;
 
     if (!pistolRound && (winner == (int)CsTeam.Terrorist || winner == (int)CsTeam.CounterTerrorist))
@@ -580,9 +657,10 @@ public partial class TeamShuffle : BasePlugin, IPluginConfig<TeamShuffleConfig>
     if (!trigger)
       return HookResult.Continue;
 
+    bool manual = pending;
     pending = false;
 
-    if (Shuffle(reason))
+    if (Shuffle(reason, manual))
       ResetCounters();
 
     return HookResult.Continue;
@@ -639,7 +717,7 @@ public partial class TeamShuffle : BasePlugin, IPluginConfig<TeamShuffleConfig>
     int gap = low > 0f ? (int)Math.Round(Math.Abs(ctPower - tPower) / low * 100f) : 0;
 
     string header = Localizer["teamshuffle.debug_power",
-      (int)Math.Round(ctPower), ctCount, (int)Math.Round(tPower), tCount, gap];
+      ctPower.ToString("0.00"), ctCount, tPower.ToString("0.00"), tCount, gap];
 
     Reply(player, info, header);
 
@@ -653,14 +731,19 @@ public partial class TeamShuffle : BasePlugin, IPluginConfig<TeamShuffleConfig>
       ulong steamId = Util.SteamId(entry.Player);
       stats.TryGetValue(steamId, out var record);
 
+      int kills = record?.Kills ?? 0;
+      int headshots = record == null ? 0 : PlayerStats.Bucket(record.KillZones, "head");
+
       Write(player, Localizer["teamshuffle.debug_player",
         entry.Player.PlayerName,
         Localizer[entry.Player.Team == CsTeam.CounterTerrorist ? "teamshuffle.team_ct" : "teamshuffle.team_t"],
-        (int)Math.Round(entry.Rating),
+        entry.Rating.ToString("0.00"),
+        (record == null ? 0.0 : record.Sigma / RatingScale).ToString("0.00"),
         record?.Rounds ?? 0,
-        record?.Kills ?? 0,
+        kills,
         record?.Deaths ?? 0,
-        (int)Math.Round(record?.Damage ?? 0f)]);
+        record?.Assists ?? 0,
+        kills > 0 ? headshots * 100 / kills : 0]);
     }
   }
 
@@ -680,7 +763,7 @@ public partial class TeamShuffle : BasePlugin, IPluginConfig<TeamShuffleConfig>
       info.ReplyToCommand($"[{ChatPrefix}] {message}");
   }
 
-  private bool Shuffle(string reason)
+  private bool Shuffle(string reason, bool manual)
   {
     var players = Utilities.GetPlayers().Where(IsPlaying).ToList();
 
@@ -689,7 +772,31 @@ public partial class TeamShuffle : BasePlugin, IPluginConfig<TeamShuffleConfig>
 
     var entries = Rated(players);
 
-    if (AlreadyBalanced(entries))
+    float ctNow = 0f;
+    float tNow = 0f;
+    int ctCount = 0;
+
+    foreach (var entry in entries)
+    {
+      if (entry.Player.Team == CsTeam.CounterTerrorist)
+      {
+        ctNow += entry.Rating;
+        ctCount++;
+      }
+      else
+        tNow += entry.Rating;
+    }
+
+    var (groupA, groupB, sumA, sumB) = Split(entries);
+
+    bool countsOk = Math.Abs(ctCount * 2 - entries.Count) <= 1;
+    float gapNow = Gap(ctNow, tNow);
+    bool balanced = countsOk && Math.Min(ctNow, tNow) > 0f && gapNow <= Config.ShuffleToleranceRatio;
+
+    if (!balanced && !manual && countsOk && Gap(sumA, sumB) >= gapNow - 0.01f)
+      balanced = true;
+
+    if (balanced)
     {
       if (Config.ShuffleAnnounce)
         Server.PrintToChatAll($" {CC.Orchid}{ChatPrefix}{CC.Default} {Localizer["teamshuffle.already_balanced"]}");
@@ -697,33 +804,20 @@ public partial class TeamShuffle : BasePlugin, IPluginConfig<TeamShuffleConfig>
       return true;
     }
 
-    List<CCSPlayerController> groupA = [];
-    List<CCSPlayerController> groupB = [];
-    float sumA = 0f;
-    float sumB = 0f;
+    int keepA = 0;
+    int keepB = 0;
 
-    int total = entries.Count;
-    int capA = (total + 1) / 2;
-    int capB = total / 2;
-
-    foreach (var entry in entries)
+    foreach (var player in groupA)
     {
-      bool toA = groupB.Count >= capB || (groupA.Count < capA && sumA <= sumB);
-
-      if (toA)
-      {
-        groupA.Add(entry.Player);
-        sumA += entry.Rating;
-      }
-      else
-      {
-        groupB.Add(entry.Player);
-        sumB += entry.Rating;
-      }
+      if (player.Team == CsTeam.CounterTerrorist) keepA++;
+      else keepB++;
     }
 
-    int keepA = groupA.Count(p => p.Team == CsTeam.CounterTerrorist) + groupB.Count(p => p.Team == CsTeam.Terrorist);
-    int keepB = groupA.Count(p => p.Team == CsTeam.Terrorist) + groupB.Count(p => p.Team == CsTeam.CounterTerrorist);
+    foreach (var player in groupB)
+    {
+      if (player.Team == CsTeam.Terrorist) keepA++;
+      else keepB++;
+    }
 
     var priority = groupA.Count > groupB.Count ? PriorityTeam() : null;
     var teamA = priority ?? (keepA >= keepB ? CsTeam.CounterTerrorist : CsTeam.Terrorist);
@@ -738,21 +832,75 @@ public partial class TeamShuffle : BasePlugin, IPluginConfig<TeamShuffleConfig>
     return true;
   }
 
-  private bool AlreadyBalanced(List<(CCSPlayerController Player, float Rating)> entries)
+  private static float Gap(float a, float b)
   {
-    float ct = entries.Where(e => e.Player.Team == CsTeam.CounterTerrorist).Sum(e => e.Rating);
-    float t = entries.Where(e => e.Player.Team == CsTeam.Terrorist).Sum(e => e.Rating);
-    int ctCount = entries.Count(e => e.Player.Team == CsTeam.CounterTerrorist);
-    int tCount = entries.Count - ctCount;
+    float low = Math.Min(a, b);
+    if (low > 0f)
+      return Math.Abs(a - b) / low;
 
-    if (Math.Abs(ctCount - tCount) > 1)
-      return false;
+    return a == b ? 0f : float.MaxValue;
+  }
 
-    float low = Math.Min(ct, t);
-    if (low <= 0f)
-      return false;
+  private static (List<CCSPlayerController> A, List<CCSPlayerController> B, float SumA, float SumB) Split(
+    List<(CCSPlayerController Player, float Rating)> entries)
+  {
+    List<(CCSPlayerController Player, float Rating)> a = [];
+    List<(CCSPlayerController Player, float Rating)> b = [];
+    float sumA = 0f;
+    float sumB = 0f;
 
-    return Math.Abs(ct - t) / low <= Config.ShuffleToleranceRatio;
+    int capA = (entries.Count + 1) / 2;
+    int capB = entries.Count / 2;
+
+    foreach (var entry in entries)
+    {
+      if (b.Count >= capB || (a.Count < capA && sumA <= sumB))
+      {
+        a.Add(entry);
+        sumA += entry.Rating;
+      }
+      else
+      {
+        b.Add(entry);
+        sumB += entry.Rating;
+      }
+    }
+
+    for (int pass = 0; pass < 8; pass++)
+    {
+      float diff = Math.Abs(sumA - sumB);
+      int bestI = -1;
+      int bestJ = -1;
+      float bestDiff = diff - 0.001f;
+
+      for (int i = 0; i < a.Count; i++)
+      {
+        for (int j = 0; j < b.Count; j++)
+        {
+          float delta = a[i].Rating - b[j].Rating;
+          float next = Math.Abs(sumA - sumB - 2f * delta);
+
+          if (next < bestDiff)
+          {
+            bestDiff = next;
+            bestI = i;
+            bestJ = j;
+          }
+        }
+      }
+
+      if (bestI < 0)
+        break;
+
+      var swap = a[bestI];
+      float moved = swap.Rating - b[bestJ].Rating;
+      a[bestI] = b[bestJ];
+      b[bestJ] = swap;
+      sumA -= moved;
+      sumB += moved;
+    }
+
+    return (a.ConvertAll(e => e.Player), b.ConvertAll(e => e.Player), sumA, sumB);
   }
 
   private int Plan(List<CCSPlayerController> group, CsTeam team)
@@ -878,7 +1026,7 @@ public partial class TeamShuffle : BasePlugin, IPluginConfig<TeamShuffleConfig>
     if (!int.TryParse(info.GetArg(1), out int target))
       return HookResult.Continue;
 
-    if (target == (int)CsTeam.Spectator || target == (int)CsTeam.None)
+    if (target == (int)CsTeam.Spectator)
     {
       if (!Config.DisableSelectSpec || Util.HasAccess(player, Config.ShuffleSpecImmuneFlag))
         return HookResult.Continue;
@@ -892,6 +1040,12 @@ public partial class TeamShuffle : BasePlugin, IPluginConfig<TeamShuffleConfig>
 
     if (player.Team == CsTeam.Terrorist || player.Team == CsTeam.CounterTerrorist)
     {
+      if (!Util.IsAlive(player) && MaySpawn(player.EntityHandle.Raw))
+      {
+        TryRespawn(player);
+        return HookResult.Handled;
+      }
+
       PlayBlocked(player);
       return HookResult.Handled;
     }
@@ -927,5 +1081,6 @@ public partial class TeamShuffle : BasePlugin, IPluginConfig<TeamShuffleConfig>
 
     player.ChangeTeam(team);
     player.PrintToChat($" {CC.Orchid}{ChatPrefix}{CC.Default} {Localizer["teamshuffle.auto_assigned", TeamName(team)]}");
+    TryRespawn(player);
   }
 }
